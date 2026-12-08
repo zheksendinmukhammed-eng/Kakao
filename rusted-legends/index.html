@@ -1,0 +1,841 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Rusted Legends RTS</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  html,body{margin:0;padding:0;background:#141810;overscroll-behavior:none;}
+  *{-webkit-tap-highlight-color:transparent;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useRef, useEffect, useState, useCallback } = React;
+
+// ==================== КОНСТАНТЫ ====================
+const W = 1600, H = 1000; // размер мира
+
+const UNIT_STATS = {
+  scout:     { name: "Разведчик",  hp: 70,  dmg: 6,  range: 90,  reload: 0.5, speed: 1.7, cost: 100, r: 8,  build: 3,  color: "#c9d1d9" },
+  tank:      { name: "Танк",       hp: 160, dmg: 15, range: 115, reload: 1.0, speed: 1.0, cost: 250, r: 11, build: 6,  color: "#4a8f3c" },
+  heavy:     { name: "Тяжёлый",    hp: 340, dmg: 26, range: 125, reload: 1.6, speed: 0.7, cost: 500, r: 14, build: 10, color: "#8f6a3c" },
+  artillery: { name: "Артиллерия", hp: 90,  dmg: 45, range: 280, reload: 3.0, speed: 0.55, cost: 450, r: 10, build: 9,  color: "#7a5ba6" },
+  rocket:    { name: "Ракетница",  hp: 110, dmg: 35, range: 320, reload: 3.5, speed: 0.5, cost: 550, r: 11, build: 10, splash: 70, color: "#c96a2a" },
+  helicopter:{ name: "Вертолёт",   hp: 180, dmg: 12, range: 150, reload: 0.8, speed: 2.2, cost: 600, r: 12, build: 8,  air: true, color: "#3cb8c9" },
+  repair:    { name: "Ремонтник",  hp: 100, dmg: 0,  range: 90,  reload: 0,   speed: 1.0, cost: 300, r: 10, build: 5,  heal: true, color: "#e0e04a" },
+};
+const BUILD_STATS = {
+  hq:       { name: "Штаб",         hp: 2200, cost: 0,   w: 70, color: "#3a7bd5" },
+  factory:  { name: "Завод",        hp: 900,  cost: 400, w: 55, color: "#b8860b" },
+  airfield: { name: "Аэродром",     hp: 800,  cost: 600, w: 60, color: "#5a6ab0" },
+  turret:   { name: "Турель",       hp: 550,  cost: 300, w: 34, color: "#a03a3a" },
+  derrick:  { name: "Дизель-вышка", hp: 350,  cost: 200, w: 30, color: "#2e8b8b" },
+};
+const BUILDABLE = ["factory", "airfield", "turret", "derrick"];
+const FACTORY_UNITS = ["scout", "tank", "heavy", "artillery", "rocket", "repair"];
+const AIRFIELD_UNITS = ["helicopter"];
+
+let nextId = 1;
+const mkId = () => nextId++;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// ==================== КЭШ СПРАЙТОВ (рисуем 1 раз, потом копируем) ====================
+function makeSprite(w, h, fn) {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  fn(c.getContext("2d"), w, h);
+  return c;
+}
+// фон карты: земля с пятнами и сеткой, рисуется один раз
+const BG = makeSprite(1600, 1000, (ctx, w, h) => {
+  ctx.fillStyle = "#3a4028"; ctx.fillRect(0, 0, w, h);
+  let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  for (let i = 0; i < 220; i++) { // пятна травы/грязи
+    const x = rnd() * w, y = rnd() * h, r = 20 + rnd() * 90;
+    ctx.fillStyle = ["#414730", "#353b24", "#454d2e", "#31361f"][Math.floor(rnd() * 4)];
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+  }
+  for (let i = 0; i < 500; i++) { // камни и точки
+    ctx.fillStyle = rnd() > 0.5 ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.12)";
+    ctx.fillRect(rnd() * w, rnd() * h, 2 + rnd() * 3, 2 + rnd() * 3);
+  }
+  ctx.strokeStyle = "rgba(0,0,0,0.15)"; ctx.lineWidth = 1;
+  for (let x = 0; x <= w; x += 100) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+  for (let y = 0; y <= h; y += 100) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+});
+// корпус юнита: базовый прямоугольник + детали, 2 расцветки
+const OWNER_BODY = ["#2a62c9", "#c93939"];
+const OWNER_DARK = ["#1a3d80", "#7d1f1f"];
+function unitSprite(type, owner) {
+  const s = UNIT_STATS[type];
+  return makeSprite(64, 48, (ctx, w, h) => {
+    const cx = w / 2, cy = h / 2, k = s.r / 11;
+    ctx.save(); ctx.translate(cx, cy); ctx.scale(k, k);
+    // гусеницы
+    ctx.fillStyle = "#222";
+    ctx.fillRect(-s.r, -s.r - 2, s.r * 2, 5);
+    ctx.fillRect(-s.r, s.r - 3, s.r * 2, 5);
+    ctx.fillStyle = "rgba(255,255,255,0.15)";
+    for (let i = -s.r + 2; i < s.r; i += 5) { ctx.fillRect(i, -s.r - 1, 2, 3); ctx.fillRect(i, s.r - 2, 2, 3); }
+    // корпус
+    const grad = ctx.createLinearGradient(0, -s.r, 0, s.r);
+    grad.addColorStop(0, OWNER_BODY[owner]); grad.addColorStop(1, OWNER_DARK[owner]);
+    ctx.fillStyle = grad;
+    ctx.fillRect(-s.r * 0.9, -s.r * 0.8, s.r * 1.8, s.r * 1.6);
+    ctx.strokeStyle = "rgba(0,0,0,0.5)"; ctx.lineWidth = 1.5;
+    ctx.strokeRect(-s.r * 0.9, -s.r * 0.8, s.r * 1.8, s.r * 1.6);
+    // башня/деталь
+    ctx.fillStyle = s.color;
+    if (type === "tank" || type === "heavy") {
+      ctx.beginPath(); ctx.arc(-2, 0, s.r * 0.55, 0, 7); ctx.fill();
+      ctx.fillStyle = "#111";
+      ctx.fillRect(s.r * 0.2, -1.5, s.r * (type === "heavy" ? 1.6 : 1.2), 3); // ствол
+    } else if (type === "artillery") {
+      ctx.fillStyle = "#111";
+      ctx.fillRect(-s.r * 0.4, -2, s.r * 2.2, 4);
+      ctx.fillRect(s.r * 1.5, -3, 4, 6);
+    } else if (type === "rocket") {
+      ctx.fillStyle = "#111";
+      ctx.fillRect(-s.r * 0.5, -s.r * 0.7, s.r * 0.6, s.r * 1.4);
+      ctx.fillStyle = "#c96a2a";
+      for (let i = -1; i <= 1; i++) ctx.fillRect(0, i * 6 - 2, s.r * 1.4, 4);
+    } else if (type === "scout") {
+      ctx.beginPath(); ctx.arc(-1, 0, s.r * 0.5, 0, 7); ctx.fill();
+      ctx.fillStyle = "#111"; ctx.fillRect(s.r * 0.2, -1, s.r * 0.9, 2);
+    } else if (type === "repair") {
+      ctx.fillStyle = "#111"; ctx.fillRect(-s.r * 0.3, -s.r * 0.7, s.r * 1.2, s.r * 1.4);
+      ctx.fillStyle = "#e0e04a";
+      ctx.fillRect(-3, -7, 6, 6); ctx.fillRect(-1, -9, 2, 10); ctx.fillRect(-4, -5, 8, 2); // крест
+    } else if (type === "helicopter") {
+      ctx.fillStyle = "#111";
+      ctx.fillRect(-s.r * 0.2, -1.5, s.r * 1.4, 3); // хвост
+      ctx.fillStyle = s.color;
+      ctx.beginPath(); ctx.ellipse(-2, 0, s.r * 0.6, s.r * 0.45, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = "rgba(180,230,255,0.9)";
+      ctx.beginPath(); ctx.ellipse(s.r * 0.3, 0, s.r * 0.3, s.r * 0.28, 0, 0, 7); ctx.fill(); // кабина
+    }
+    ctx.restore();
+  });
+}
+const UNIT_SPRITES = {};
+for (const t in UNIT_STATS) for (const o of [0, 1]) UNIT_SPRITES[t + o] = unitSprite(t, o);
+// здания: тень, крыша, вентиляция — рисуется один раз
+function buildingSprite(type, owner) {
+  const s = BUILD_STATS[type];
+  return makeSprite(120, 110, (ctx, w, h) => {
+    const wpx = s.w * 2, hpx = s.w * 1.7, x = (120 - wpx) / 2, y = (110 - hpx) / 2;
+    ctx.fillStyle = "rgba(0,0,0,0.4)"; ctx.fillRect(x + 5, y + 6, wpx, hpx); // тень
+    const grad = ctx.createLinearGradient(x, y, x, y + hpx);
+    grad.addColorStop(0, OWNER_BODY[owner]); grad.addColorStop(1, OWNER_DARK[owner]);
+    ctx.fillStyle = grad; ctx.fillRect(x, y, wpx, hpx);
+    ctx.fillStyle = s.color; ctx.fillRect(x + 5, y + 5, wpx - 10, hpx - 10);
+    ctx.strokeStyle = "rgba(0,0,0,0.6)"; ctx.lineWidth = 3; ctx.strokeRect(x, y, wpx, hpx);
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    for (let i = 0; i < 3; i++) ctx.fillRect(x + 10 + i * 14, y + 10, 8, 8); // вентиляция
+    ctx.fillStyle = "rgba(255,255,255,0.12)"; ctx.fillRect(x + 5, y + 5, wpx - 10, 5); // блик
+    if (type === "turret") { // ствол рисуем динамически, тут основание
+      ctx.fillStyle = "#222"; ctx.beginPath(); ctx.arc(60, 55, s.w * 0.28, 0, 7); ctx.fill();
+    }
+    if (type === "derrick") {
+      ctx.strokeStyle = "#111"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(60 - 14, 75); ctx.lineTo(60, 30); ctx.lineTo(60 + 14, 75); ctx.stroke();
+      ctx.fillStyle = "#e8c34a"; ctx.beginPath(); ctx.arc(60, 28, 7, 0, 7); ctx.fill();
+    }
+    if (type === "hq") {
+      ctx.fillStyle = "#ffd700";
+      ctx.font = "bold 40px monospace"; ctx.textAlign = "center";
+      ctx.strokeStyle = "#000"; ctx.lineWidth = 4;
+      ctx.strokeText("★", 60, 70); ctx.fillText("★", 60, 70);
+    }
+    if (type === "airfield") {
+      ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = 5; ctx.setLineDash([10, 8]);
+      ctx.beginPath(); ctx.arc(60, 55, 22, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = "#ffdd55"; ctx.font = "bold 16px monospace"; ctx.textAlign = "center"; ctx.fillText("H", 60, 61);
+    }
+    if (type === "factory") {
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      for (let i = 0; i < 3; i++) ctx.fillRect(x + 12 + i * 16, y + hpx - 18, 10, 12); // ворота
+      ctx.fillStyle = "rgba(255,255,255,0.25)";
+      ctx.fillRect(x + 8, y + 8, 6, hpx - 16); ctx.fillRect(x + wpx - 14, y + 8, 6, hpx - 16);
+    }
+  });
+}
+const BUILD_SPRITES = {};
+for (const t in BUILD_STATS) for (const o of [0, 1]) BUILD_SPRITES[t + o] = buildingSprite(t, o);
+// туман войны: маленький canvas, растягиваем со сглаживанием
+const FOG_C = document.createElement("canvas");
+
+function makeUnit(owner, type, x, y) {
+  const s = UNIT_STATS[type];
+  return { id: mkId(), kind: "unit", owner, type, x, y, hp: s.hp, maxHp: s.hp, cd: 0, tx: x, ty: y, hasOrder: false, facing: owner === 0 ? 0 : Math.PI, kills: 0, bob: Math.random() * 6 };
+}
+function makeBuilding(owner, type, x, y) {
+  const s = BUILD_STATS[type];
+  return { id: mkId(), kind: "building", owner, type, x, y, hp: s.hp, maxHp: s.hp, cd: 0, queue: [], prog: 0 };
+}
+function baseFor(owner) {
+  const x = owner === 0 ? 180 : W - 180;
+  const y = H / 2;
+  const hq = makeBuilding(owner, "hq", x, y);
+  const f = makeBuilding(owner, "factory", x + (owner === 0 ? 100 : -100), y - 90);
+  const d = makeBuilding(owner, "derrick", x + (owner === 0 ? 40 : -40), y + 110);
+  return [hq, f, d];
+}
+
+// ==================== ЗВУК (WebAudio) ====================
+let AC = null;
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function sfx(kind, vol = 1) {
+  const c = ac(); if (!c || muted) return;
+  const t = c.currentTime, g = c.createGain();
+  g.connect(c.destination);
+  if (kind === "shot") {
+    const o = c.createOscillator(); o.type = "square";
+    o.frequency.setValueAtTime(220, t); o.frequency.exponentialRampToValueAtTime(60, t + 0.08);
+    g.gain.setValueAtTime(0.04 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+    o.connect(g); o.start(t); o.stop(t + 0.09);
+  } else if (kind === "boom") {
+    const buf = c.createBuffer(1, c.sampleRate * 0.3, c.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const f = c.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 400;
+    g.gain.setValueAtTime(0.25 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+    src.connect(f); f.connect(g); src.start(t);
+  } else if (kind === "click") {
+    const o = c.createOscillator(); o.type = "sine"; o.frequency.value = 600;
+    g.gain.setValueAtTime(0.05 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+    o.connect(g); o.start(t); o.stop(t + 0.07);
+  }
+}
+let muted = false;
+
+// ==================== ОСНОВНОЙ КОМПОНЕНТ ====================
+function App() {
+  const canvasRef = useRef(null);
+  const [screen, setScreen] = useState("menu");
+  const [mode, setMode] = useState(null);
+  const [hud, setHud] = useState({ money: 0, income: 0, units: 0, wave: 0, nextWave: 0, activePlayer: 0, msg: "", result: null });
+  const [buildMenuFor, setBuildMenuFor] = useState(null);
+  const [mutedUI, setMutedUI] = useState(false);
+  const [missionUnlocked, setMissionUnlocked] = useState(1);
+
+  const G = useRef(null);
+
+  // ориентация
+  const [portrait, setPortrait] = useState(typeof window !== "undefined" ? window.innerHeight > window.innerWidth : false);
+  useEffect(() => {
+    const check = () => setPortrait(window.innerHeight > window.innerWidth);
+    window.addEventListener("resize", check); window.addEventListener("orientationchange", check);
+    return () => { window.removeEventListener("resize", check); window.removeEventListener("orientationchange", check); };
+  }, []);
+
+  const forceLandscape = useCallback(async () => {
+    try { const el = document.documentElement; if (!document.fullscreenElement && el.requestFullscreen) await el.requestFullscreen(); } catch (e) {}
+    try { if (window.screen && window.screen.orientation && window.screen.orientation.lock) await window.screen.orientation.lock("landscape"); } catch (e) {}
+  }, []);
+
+  const startGame = useCallback((m, ms = 1) => {
+    nextId = 1;
+    const diff = m === "campaign" ? ms : m === "survival" ? 1 : 0;
+    const ents = [...baseFor(0), ...baseFor(1)];
+    G.current = {
+      mode: m, mission: ms, ents, money: [600, 600], income: [6, 6],
+      waves: 0, waveTimer: m === "survival" ? 30 : 0, time: 0, aiTimer: 8, aiDiff: diff,
+      aiBuildTimer: 20, selection: [], activePlayer: 0, effects: [], buildMode: null,
+      msg: "", msgT: 0, over: null,
+      // туман войны: 0 неизвестно, 1 исследовано, 2 видно
+      fogW: Math.ceil(W / 20), fogH: Math.ceil(H / 20),
+      fog: new Uint8Array(Math.ceil(W / 20) * Math.ceil(H / 20)),
+      kills: 0,
+    };
+    setMode(m); setScreen("game"); setBuildMenuFor(null);
+    forceLandscape();
+  }, [forceLandscape]);
+
+  const quit = () => { setScreen("menu"); setBuildMenuFor(null); };
+  const toggleMute = () => { muted = !muted; setMutedUI(muted); };
+
+  // ==================== ВВОД ====================
+  const drag = useRef(null);
+  const toWorld = (e) => {
+    const rect = canvasRef.current.getBoundingClientRect();
+    return { x: (e.clientX - rect.left) / rect.width * W, y: (e.clientY - rect.top) / rect.height * H };
+  };
+  const p2 = (o) => ({ x: o.x, y: o.y });
+  const flash = (g, m) => { g.msg = m; g.msgT = 2.5; };
+
+  const onPointerDown = (e) => {
+    const g = G.current; if (!g || g.over) return;
+    ac(); // разблокировать звук
+    const p = toWorld(e);
+    // тап по миникарте — выделить юнитов в районе
+    const rect = canvasRef.current.getBoundingClientRect();
+    const cx = (e.clientX - rect.left) / rect.width, cy = (e.clientY - rect.top) / rect.height;
+    if (cx < 0.13 && cy < 0.22 && g.mode !== "nominimap") { // зона миникарты
+      const wx = (cx / 0.13) * W, wy = (cy / 0.22) * H;
+      g.selection = g.ents.filter(u => u.kind === "unit" && u.owner === g.activePlayer && Math.hypot(u.x - wx, u.y - wy) < 150);
+      setBuildMenuFor(null);
+      return;
+    }
+    drag.current = { start: p, cur: p, box: false };
+  };
+  const onPointerMove = (e) => {
+    const d = drag.current; if (!d) return;
+    const p = toWorld(e); d.cur = p;
+    if (Math.hypot(p.x - d.start.x, p.y - d.start.y) > 25) d.box = true;
+  };
+  const onPointerUp = (e) => {
+    const g = G.current; const d = drag.current; drag.current = null;
+    if (!g || !d || g.over) return;
+    const mine = (u) => u.owner === g.activePlayer;
+    if (g.buildMode) {
+      const t = g.buildMode, cost = BUILD_STATS[t].cost;
+      if (g.money[g.activePlayer] < cost) { flash(g, "Недостаточно денег!"); sfx("click", 0.5); return; }
+      const near = g.ents.some(u => u.kind === "building" && u.owner === g.activePlayer && dist(u, d.cur) < 180);
+      const overlap = g.ents.some(u => dist(u, d.cur) < 50);
+      if (!near) { flash(g, "Стройте рядом со своими зданиями!"); return; }
+      if (overlap) { flash(g, "Место занято!"); return; }
+      g.money[g.activePlayer] -= cost;
+      g.ents.push(makeBuilding(g.activePlayer, t, d.cur.x, d.cur.y));
+      if (t === "derrick") g.income[g.activePlayer] += 8;
+      sfx("build");
+      g.buildMode = null;
+      return;
+    }
+    if (!d.box) {
+      const hit = g.ents.find(u => visibleTo(g, g.activePlayer, u) && Math.hypot(u.x - d.cur.x, u.y - d.cur.y) < (u.kind === "building" ? 40 : 20));
+      if (hit && mine(hit)) {
+        g.selection = [hit];
+        setBuildMenuFor(hit.kind === "building" && (hit.type === "factory" || hit.type === "airfield") ? hit.id : null);
+        sfx("click");
+        return;
+      }
+      if (g.selection.length) {
+        const enemy = g.ents.find(u => u.owner !== g.activePlayer && visibleTo(g, g.activePlayer, u) && Math.hypot(u.x - d.cur.x, u.y - d.cur.y) < (u.kind === "building" ? 45 : 22));
+        for (const s of g.selection) {
+          if (s.kind !== "unit") continue;
+          if (enemy) { s.attackTarget = enemy.id; s.hasOrder = true; }
+          else { s.attackTarget = null; s.hasOrder = true; s.tx = d.cur.x; s.ty = d.cur.y; }
+        }
+        g.effects.push({ type: "mark", x: d.cur.x, y: d.cur.y, t: 0.4 });
+        sfx("click", 0.6);
+        return;
+      }
+      g.selection = []; setBuildMenuFor(null);
+    } else {
+      const x1 = Math.min(d.start.x, d.cur.x), x2 = Math.max(d.start.x, d.cur.x);
+      const y1 = Math.min(d.start.y, d.cur.y), y2 = Math.max(d.start.y, d.cur.y);
+      g.selection = g.ents.filter(u => u.kind === "unit" && mine(u) && u.x >= x1 && u.x <= x2 && u.y >= y1 && u.y <= y2);
+      setBuildMenuFor(null);
+    }
+  };
+
+  const queueUnit = (type) => {
+    const g = G.current; if (!g) return;
+    const b = g.ents.find(u => u.id === buildMenuFor && u.owner === g.activePlayer);
+    if (!b) return;
+    const isAir = b.type === "airfield";
+    const stats = UNIT_STATS[type], cost = stats.cost;
+    if (g.money[g.activePlayer] < cost) { flash(g, "Недостаточно денег!"); return; }
+    if (b.queue.length >= 6) { flash(g, "Очередь заполнена!"); return; }
+    g.money[g.activePlayer] -= cost;
+    b.queue.push(type);
+    sfx("click");
+  };
+
+  // ==================== ТУМАН ВОЙНЫ ====================
+  function updateFog(g) {
+    const fog = g.fog, fw = g.fogW, fh = g.fogH;
+    for (let i = 0; i < fog.length; i++) if (fog[i] === 2) fog[i] = 1;
+    const reveal = (x, y, rad) => {
+      const cx = Math.floor(x / 20), cy = Math.floor(y / 20), r = Math.ceil(rad / 20);
+      for (let gy = Math.max(0, cy - r); gy <= Math.min(fh - 1, cy + r); gy++)
+        for (let gx = Math.max(0, cx - r); gx <= Math.min(fw - 1, cx + r); gx++)
+          if (Math.hypot(gx - cx, gy - cy) <= r) fog[gy * fw + gx] = 2;
+    };
+    for (const u of g.ents) if (u.owner === g.activePlayer || g.mode === "multiplayer")
+      reveal(u.x, u.y, u.kind === "building" ? 220 : 140);
+  }
+  function visibleTo(g, owner, u) {
+    if (u.owner === owner) return true;
+    if (g.mode === "multiplayer") return true; // в хотсите видно всё
+    const cx = Math.floor(u.x / 20), cy = Math.floor(u.y / 20);
+    return g.fog[cy * g.fogW + cx] === 2;
+  }
+
+  // ==================== ЦИКЛ ====================
+  useEffect(() => {
+    if (screen !== "game") return;
+    let raf, last = performance.now();
+    const step = (now) => {
+      const dt = Math.min(0.05, (now - last) / 1000); last = now;
+      const g = G.current;
+      if (g && !g.over) update(g, dt);
+      draw();
+      if (g) {
+        setHud(h => {
+          const units = g.ents.filter(u => u.kind === "unit" && u.owner === g.activePlayer).length;
+          const msg = g.msgT > 0 ? g.msg : "";
+          if (h.money === Math.round(g.money[g.activePlayer]) && h.units === units && h.wave === g.waves && h.nextWave === Math.ceil(Math.max(0, g.waveTimer)) && h.activePlayer === g.activePlayer && h.msg === msg && h.result === g.over) return h;
+          return { money: Math.round(g.money[g.activePlayer]), income: g.income[g.activePlayer], units, wave: g.waves, nextWave: Math.ceil(Math.max(0, g.waveTimer)), activePlayer: g.activePlayer, msg, result: g.over };
+        });
+      }
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [screen]);
+
+  // ==================== ОБНОВЛЕНИЕ ====================
+  function update(g, dt) {
+    g.time += dt;
+    if (g.msgT > 0) g.msgT -= dt;
+    for (let pl = 0; pl < 2; pl++) g.money[pl] += g.income[pl] * dt;
+
+    if (g.mode === "survival") {
+      g.waveTimer -= dt;
+      if (g.waveTimer <= 0) { spawnWave(g); g.waves++; g.waveTimer = 40 + g.waves * 4; }
+    }
+    if (g.mode !== "multiplayer") aiThink(g, dt);
+
+    for (const b of g.ents) {
+      if (b.kind !== "building") continue;
+      // производство
+      if ((b.type === "factory" || b.type === "airfield") && b.queue.length) {
+        b.prog += dt;
+        const t = b.queue[0];
+        if (b.prog >= UNIT_STATS[t].build) {
+          b.prog = 0; b.queue.shift();
+          const ox = b.owner === 0 ? 60 : -60;
+          g.ents.push(makeUnit(b.owner, t, b.x + ox, b.y + (Math.random() * 40 - 20)));
+          sfx("click", 0.4);
+        }
+      }
+      if (b.type === "turret") {
+        b.cd -= dt;
+        if (b.cd <= 0) {
+          const tgt = g.ents.find(u => u.kind === "unit" && u.owner !== b.owner && dist(u, b) < 190);
+          if (tgt) { shoot(g, b, tgt, 20); b.cd = 1; }
+        }
+      }
+    }
+
+    for (const u of g.ents) {
+      if (u.kind !== "unit") continue;
+      const s = UNIT_STATS[u.type];
+      u.cd -= dt;
+      if (s.air) u.bob += dt * 6;
+
+      // ремонтник лечит
+      if (s.heal) {
+        let healed = false;
+        for (const f of g.ents) {
+          if (f.owner !== u.owner || f === u || f.hp >= f.maxHp) continue;
+          if (dist(u, f) < s.range + 30) {
+            f.hp = Math.min(f.maxHp, f.hp + 14 * dt);
+            g.effects.push({ type: "heal", x: f.x, y: f.y, t: 0.15 });
+            healed = true; break;
+          }
+        }
+        if (!healed && u.hasOrder) {
+          const d = Math.hypot(u.tx - u.x, u.ty - u.y);
+          if (d > 10) { u.x += (u.tx - u.x) / d * s.speed * 60 * dt; u.y += (u.ty - u.y) / d * s.speed * 60 * dt; }
+          else u.hasOrder = false;
+        }
+        continue;
+      }
+
+      let target = null;
+      if (u.attackTarget != null) {
+        target = g.ents.find(e => e.id === u.attackTarget && e.hp > 0);
+        if (!target) u.attackTarget = null;
+      }
+      if (!target) {
+        let best = null, bd = s.range;
+        for (const e of g.ents) {
+          if (e.owner === u.owner || e.hp <= 0) continue;
+          if (s.air && e.kind === "building") continue;
+          const d = dist(u, e) - (e.kind === "building" ? 25 : 0);
+          if (d < bd) { bd = d; best = e; }
+        }
+        target = best;
+      }
+      const moveTarget = target || (u.hasOrder ? { x: u.tx, y: u.ty } : null);
+      if (moveTarget) {
+        const d = dist(u, moveTarget);
+        const inRange = target && d <= s.range + (target.kind === "building" ? 25 : 0);
+        const arrived = !target && d < 12;
+        if (inRange || arrived) {
+          if (u.hasOrder && arrived) u.hasOrder = false;
+          if (target && u.cd <= 0 && d <= s.range + 30) {
+            shoot(g, u, target, s.dmg * (1 + u.kills * 0.1), s.splash);
+            u.cd = s.reload;
+          }
+        } else if (d > 10) {
+          const vx = (moveTarget.x - u.x) / d, vy = (moveTarget.y - u.y) / d;
+          u.x += vx * s.speed * 60 * dt; u.y += vy * s.speed * 60 * dt;
+          u.facing = Math.atan2(vy, vx);
+        }
+      }
+      u.x = Math.max(10, Math.min(W - 10, u.x)); u.y = Math.max(10, Math.min(H - 10, u.y));
+    }
+
+    g.effects = g.effects.filter(fx => { fx.t -= dt; return fx.t > 0; });
+    updateFog(g);
+    g.ents = g.ents.filter(u => u.hp > 0);
+    g.selection = g.selection.filter(u => g.ents.includes(u));
+    setBuildMenuFor(id => (g.ents.some(e => e.id === id) ? id : null));
+    checkEnd(g);
+  }
+
+  function shoot(g, from, to, dmg, splash) {
+    sfx(from.kind === "unit" && UNIT_STATS[from.type] && UNIT_STATS[from.type].range > 200 ? "boom" : "shot", 0.5);
+    g.effects.push({ type: "shot", x1: from.x, y1: from.y, x2: to.x, y2: to.y, t: 0.12, big: dmg > 25 });
+    to.hp -= dmg;
+    if (to.hp <= 0 && from.kind === "unit") { from.kills++; if (from.owner === 0) g.kills++; }
+    if (splash) {
+      for (const e of g.ents) {
+        if (e.owner === to.owner || e === to || e.hp <= 0) continue;
+        if (dist(e, to) < splash) { e.hp -= dmg * 0.5; if (e.hp <= 0 && from.kind === "unit") from.kills++; }
+      }
+      g.effects.push({ type: "explosion", x: to.x, y: to.y, t: 0.5, r: splash });
+    }
+    if (to.hp <= 0) {
+      g.effects.push({ type: "explosion", x: to.x, y: to.y, t: 0.6, r: to.kind === "building" ? 55 : 22 });
+      sfx("boom", 0.8);
+    }
+  }
+
+  function spawnWave(g) {
+    const n = 3 + Math.floor(g.waves * 1.5);
+    const types = ["scout", "tank"];
+    if (g.waves >= 2) types.push("heavy", "rocket");
+    if (g.waves >= 4) types.push("artillery");
+    if (g.waves >= 5) types.push("helicopter");
+    for (let i = 0; i < n; i++) {
+      const t = types[Math.floor(Math.random() * types.length)];
+      g.ents.push(makeUnit(1, t, W - 60, Math.random() * (H - 200) + 100));
+    }
+    flash(g, `⚠ Волна ${g.waves + 1}! Врагов: ${n}`);
+    sfx("boom", 0.4);
+  }
+
+  function aiThink(g, dt) {
+    g.aiTimer -= dt; g.aiBuildTimer -= dt;
+    const diff = g.aiDiff;
+    g.money[1] += (g.mode === "campaign" ? 6 + diff * 4 : 5) * dt;
+    if (g.aiTimer <= 0) {
+      const fac = g.ents.find(u => u.owner === 1 && u.type === "factory" && u.hp > 0);
+      const air = g.ents.find(u => u.owner === 1 && u.type === "airfield" && u.hp > 0);
+      if (fac && fac.queue.length < 2) {
+        const pool = diff >= 3 ? ["tank", "tank", "heavy", "rocket", "artillery", "repair"] : diff >= 2 ? ["tank", "tank", "heavy", "rocket", "scout"] : diff === 1 ? ["scout", "tank", "tank", "heavy"] : ["scout", "scout", "tank"];
+        fac.queue.push(pool[Math.floor(Math.random() * pool.length)]);
+      }
+      if (air && air.queue.length < 1 && g.money[1] > 800 && diff >= 2) air.queue.push("helicopter");
+      g.aiTimer = Math.max(3, 9 - diff * 2);
+    }
+    // ИИ строит базу
+    if (g.aiBuildTimer <= 0) {
+      const hq = g.ents.find(u => u.owner === 1 && u.type === "hq");
+      if (hq) {
+        const factories = g.ents.filter(u => u.owner === 1 && u.type === "factory").length;
+        const turrets = g.ents.filter(u => u.owner === 1 && u.type === "turret").length;
+        const derricks = g.ents.filter(u => u.owner === 1 && u.type === "derrick").length;
+        if (derricks < 3 && g.money[1] >= 200) { g.ents.push(makeBuilding(1, "derrick", hq.x + (Math.random() * 200 - 100), hq.y + 140 + Math.random() * 60)); g.income[1] += 8; g.money[1] -= 200; }
+        else if (turrets < 2 + diff && g.money[1] >= 300) { g.ents.push(makeBuilding(1, "turret", hq.x - 100 - turrets * 60, hq.y + 80)); g.money[1] -= 300; }
+        else if (factories < 2 && g.money[1] >= 400) { g.ents.push(makeBuilding(1, "factory", hq.x - 100, hq.y - 90 - factories * 100)); g.money[1] -= 400; }
+        else if (g.money[1] >= 600 && diff >= 2 && !g.ents.some(u => u.owner === 1 && u.type === "airfield")) { g.ents.push(makeBuilding(1, "airfield", hq.x - 60, hq.y + 200)); g.money[1] -= 600; }
+      }
+      g.aiBuildTimer = 15;
+    }
+    if (g.mode === "campaign") {
+      g.waveTimer -= dt;
+      if (g.waveTimer <= 0) {
+        const army = g.ents.filter(u => u.kind === "unit" && u.owner === 1);
+        const need = 4 + diff * 2 + g.waves;
+        if (army.length >= Math.min(need, 12)) {
+          const target = g.ents.find(u => u.owner === 0 && u.kind === "building") || { x: 200, y: H / 2 };
+          for (const u of army) { u.attackTarget = null; u.hasOrder = true; u.tx = target.x; u.ty = target.y; }
+          g.waves++;
+        }
+        g.waveTimer = 25 - diff * 5;
+      }
+    }
+  }
+
+  function checkEnd(g) {
+    if (g.over) return;
+    const p0hq = g.ents.some(u => u.owner === 0 && u.type === "hq");
+    const p1hq = g.ents.some(u => u.owner === 1 && u.type === "hq");
+    if (g.mode === "survival") {
+      if (!p0hq) g.over = { win: false, text: `Вы продержались ${g.waves} волн. Счёт: ${g.waves * 100 + g.kills * 10}` };
+    } else if (g.mode === "campaign") {
+      if (!p1hq) { g.over = { win: true, text: `Миссия ${g.mission} пройдена! Убито врагов: ${g.kills}` }; setMissionUnlocked(m => Math.max(m, Math.min(3, g.mission + 1))); }
+      else if (!p0hq) g.over = { win: false, text: "Ваш штаб уничтожен. Поражение." };
+    } else {
+      if (!p0hq && !p1hq) g.over = { win: null, text: "Ничья!" };
+      else if (!p1hq) g.over = { win: 0, text: "Игрок 1 победил!" };
+      else if (!p0hq) g.over = { win: 1, text: "Игрок 2 победил!" };
+    }
+  }
+
+  // ==================== ОТРИСОВКА ====================
+  function draw() {
+    const c = canvasRef.current; const g = G.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    // чёткость: подгоняем размер канваса под экран (не выше 2x — ради FPS)
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const wantW = Math.round(c.clientWidth * dpr), wantH = Math.round(c.clientHeight * dpr);
+    if (wantW > 0 && (c.width !== wantW || c.height !== wantH)) { c.width = wantW; c.height = wantH; }
+    const cw = c.width, ch = c.height, sx = cw / W, sy = ch / H;
+    ctx.drawImage(BG, 0, 0, BG.width, BG.height, 0, 0, cw, ch);
+    if (!g) return;
+    const selIds = new Set(g.selection.map(u => u.id));
+
+    const drawEnt = (u) => {
+      if (u.kind === "building") {
+        const s = BUILD_STATS[u.type];
+        const w = s.w * 2.4 * sx, h = s.w * 2.2 * sy;
+        ctx.drawImage(BUILD_SPRITES[u.type + u.owner], u.x * sx - w / 2, u.y * sy - h / 2, w, h);
+        if (u.type === "turret") { // ствол турели поворачивается
+          const tgt = g.ents.find(e => e.kind === "unit" && e.owner !== u.owner && dist(e, u) < 190);
+          const ang = tgt ? Math.atan2(tgt.y - u.y, tgt.x - u.x) : (u.lastAng ?? 0);
+          if (tgt) u.lastAng = ang;
+          ctx.save(); ctx.translate(u.x * sx, u.y * sy); ctx.rotate(ang);
+          ctx.fillStyle = "#111"; ctx.fillRect(0, -2.5 * sx, 26 * sx, 5 * sx);
+          ctx.restore();
+        }
+        if (u.queue.length) {
+          const t = u.queue[0], p = u.prog / UNIT_STATS[t].build;
+          ctx.fillStyle = "#0009"; ctx.fillRect((u.x - s.w / 2) * sx, (u.y + s.w / 2 + 2) * sy, s.w * sx, 5 * sy);
+          ctx.fillStyle = "#5f5"; ctx.fillRect((u.x - s.w / 2) * sx, (u.y + s.w / 2 + 2) * sy, s.w * sx * p, 5 * sy);
+        }
+        hpBar(ctx, u, sx, sy);
+        if (selIds.has(u.id)) ring(ctx, u, s.w + 10, sx, sy, "#5ff");
+      } else {
+        const s = UNIT_STATS[u.type];
+        const fly = s.air ? -8 * sy - Math.sin(u.bob) * 3 * sy : 0;
+        const size = s.r * 4 * sx;
+        if (s.air) { // тень на земле + винт
+          ctx.fillStyle = "rgba(0,0,0,0.3)";
+          ctx.beginPath(); ctx.ellipse(u.x * sx, u.y * sy + 6 * sy, s.r * sx, s.r * 0.5 * sx, 0, 0, 7); ctx.fill();
+        }
+        ctx.save();
+        ctx.translate(u.x * sx, u.y * sy + fly);
+        ctx.rotate(u.facing);
+        ctx.drawImage(UNIT_SPRITES[u.type + u.owner], -size / 2, -size * 0.375, size, size * 0.75);
+        ctx.restore();
+        if (s.air) {
+          const bl = s.r * 2.2 * Math.abs(Math.sin(u.bob * 2));
+          ctx.strokeStyle = "rgba(220,220,220,0.65)"; ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(u.x * sx - bl * sx, u.y * sy + fly - s.r * 0.6 * sy);
+          ctx.lineTo(u.x * sx + bl * sx, u.y * sy + fly - s.r * 0.6 * sy);
+          ctx.stroke();
+        }
+        if (u.kills >= 3) {
+          ctx.fillStyle = "#ffd700"; ctx.font = `${9 * sx}px monospace`;
+          ctx.fillText("★".repeat(Math.min(3, Math.floor(u.kills / 3))), (u.x - 9) * sx, (u.y - 17) * sy + fly);
+        }
+        hpBar(ctx, u, sx, sy);
+        if (selIds.has(u.id)) ring(ctx, u, s.r + 8, sx, sy, "#5ff");
+      }
+    };
+    // свои — рисуем всегда; чужие — только если видно
+    for (const u of g.ents) if (u.owner === g.activePlayer || g.mode === "multiplayer") drawEnt(u);
+    for (const u of g.ents) if (u.owner !== g.activePlayer && g.mode !== "multiplayer" && visibleTo(g, g.activePlayer, u)) drawEnt(u);
+
+    // эффекты
+    for (const fx of g.effects) {
+      if (fx.type === "shot") {
+        ctx.strokeStyle = fx.big ? "rgba(255,200,80,0.9)" : "rgba(255,255,150,0.7)";
+        ctx.lineWidth = fx.big ? 4 * sx : 2 * sx;
+        ctx.beginPath(); ctx.moveTo(fx.x1 * sx, fx.y1 * sy); ctx.lineTo(fx.x2 * sx, fx.y2 * sy); ctx.stroke();
+      } else if (fx.type === "mark") {
+        ctx.strokeStyle = "rgba(120,255,120,0.8)"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(fx.x * sx, fx.y * sy, (1 - fx.t / 0.4) * 20 * sx, 0, 7); ctx.stroke();
+      } else if (fx.type === "explosion") {
+        const p = 1 - fx.t / 0.6;
+        ctx.fillStyle = `rgba(255,${140 - p * 100},40,${0.8 * (1 - p)})`;
+        ctx.beginPath(); ctx.arc(fx.x * sx, fx.y * sy, fx.r * sx * (0.4 + p), 0, 7); ctx.fill();
+      } else if (fx.type === "heal") {
+        ctx.strokeStyle = "rgba(100,255,100,0.8)"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(fx.x * sx, fx.y * sy, 12 * sx, 0, 7); ctx.stroke();
+      }
+    }
+
+    // туман войны: рендерим в мини-canvas и растягиваем (быстро и мягко)
+    if (g.mode !== "multiplayer") {
+      FOG_C.width = g.fogW; FOG_C.height = g.fogH;
+      const fctx = FOG_C.getContext("2d");
+      const img = fctx.createImageData(g.fogW, g.fogH);
+      for (let i = 0; i < g.fog.length; i++) {
+        const v = g.fog[i], o = i * 4;
+        img.data[o] = 5; img.data[o + 1] = 8; img.data[o + 2] = 4;
+        img.data[o + 3] = v === 2 ? 0 : v === 1 ? 140 : 242;
+      }
+      fctx.putImageData(img, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(FOG_C, 0, 0, g.fogW, g.fogH, 0, 0, cw, ch);
+    }
+
+    // рамка выделения
+    const d = drag.current;
+    if (d && d.box) {
+      ctx.strokeStyle = "#5ff"; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+      ctx.strokeRect(Math.min(d.start.x, d.cur.x) * sx, Math.min(d.start.y, d.cur.y) * sy, Math.abs(d.cur.x - d.start.x) * sx, Math.abs(d.cur.y - d.start.y) * sy);
+      ctx.setLineDash([]);
+    }
+    if (g.buildMode && d) {
+      ctx.strokeStyle = "#ff5"; ctx.lineWidth = 2;
+      ctx.strokeRect((d.cur.x - 27) * sx, (d.cur.y - 27) * sy, 54 * sx, 54 * sy);
+    }
+
+    // миникарта
+    const mw = 0.13 * cw, mh = 0.22 * ch;
+    ctx.fillStyle = "rgba(0,0,0,0.75)"; ctx.fillRect(4, 4, mw, mh);
+    ctx.strokeStyle = "#5f5"; ctx.lineWidth = 1; ctx.strokeRect(4, 4, mw, mh);
+    for (const u of g.ents) {
+      const vis = u.owner === g.activePlayer || g.mode === "multiplayer" || visibleTo(g, g.activePlayer, u);
+      if (!vis) continue;
+      ctx.fillStyle = u.owner === 0 ? "#5af" : "#f55";
+      ctx.fillRect(4 + (u.x / W) * mw - 1.5, 4 + (u.y / H) * mh - 1.5, u.kind === "building" ? 4 : 3, u.kind === "building" ? 4 : 3);
+    }
+  }
+
+  function hpBar(ctx, u, sx, sy) {
+    const w = u.kind === "building" ? BUILD_STATS[u.type].w : UNIT_STATS[u.type].r * 2;
+    const frac = u.hp / u.maxHp;
+    ctx.fillStyle = "#000a"; ctx.fillRect((u.x - w / 2) * sx, (u.y - w / 2 - 10) * sy, w * sx, 4 * sy);
+    ctx.fillStyle = frac > 0.5 ? "#4c4" : frac > 0.25 ? "#cc4" : "#c44";
+    ctx.fillRect((u.x - w / 2) * sx, (u.y - w / 2 - 10) * sy, w * sx * frac, 4 * sy);
+  }
+  function ring(ctx, u, r, sx, sy, col) {
+    ctx.strokeStyle = col; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(u.x * sx, u.y * sy, r * sx, 0, 7); ctx.stroke();
+  }
+
+  // ==================== UI ====================
+  if (screen === "menu") {
+    return (
+      <div className="min-h-screen bg-[#141810] text-green-200 font-mono flex flex-col items-center justify-center gap-3 p-6">
+        <h1 className="text-3xl font-bold text-yellow-400 tracking-widest">RUSTED LEGENDS</h1>
+        <p className="text-xs text-green-400/70">пиксельный RTS · туман войны · авиация · ветераны</p>
+        <div className="w-full max-w-sm flex flex-col gap-2.5 mt-3">
+          {[1, 2, 3].map(m => (
+            <button key={m} disabled={m > missionUnlocked}
+              className={`p-3 rounded-lg border text-left ${m <= missionUnlocked ? "bg-[#2a3a1a] border-green-700" : "bg-[#1a2012] border-green-900 opacity-40"}`}
+              onClick={() => startGame("campaign", m)}>
+              <div className="font-bold text-yellow-300">1. КАМПАНИЯ · Миссия {m}</div>
+              <div className="text-[10px] text-green-400/70">{m === 1 ? "Разведка боем" : m === 2 ? "Укреплённая база" : "Генеральный штурм"}</div>
+            </button>
+          ))}
+          <button className="bg-[#2a3a1a] border border-green-700 rounded-lg p-3 text-left" onClick={() => startGame("survival")}>
+            <div className="font-bold text-yellow-300">2. ВЫЖИВАНИЕ</div>
+            <div className="text-[10px] text-green-400/70">Бесконечные волны · вертолёты с 5-й волны</div>
+          </button>
+          <button className="bg-[#2a3a1a] border border-green-700 rounded-lg p-3 text-left" onClick={() => startGame("multiplayer")}>
+            <div className="font-bold text-yellow-300">3. МУЛЬТИПЛЕЕР</div>
+            <div className="text-[10px] text-green-400/70">Hotseat: 2 игрока, без тумана войны</div>
+          </button>
+        </div>
+        <button onClick={toggleMute} className="text-xs text-green-500 underline mt-2">{mutedUI ? "🔇 Звук выкл" : "🔊 Звук вкл"}</button>
+      </div>
+    );
+  }
+
+  const g = G.current;
+  return (
+    <div className="min-h-screen bg-[#141810] text-green-100 font-mono flex flex-col select-none touch-none">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-[#0d110a] border-b border-green-900 text-sm">
+        <div className="flex gap-3">
+          <span className="text-yellow-300">💰 {hud.money}</span>
+          <span className="text-green-400">+{hud.income}/с</span>
+          <span>🎖 {hud.units}</span>
+          {mode === "survival" && <span className="text-red-400">Волна {hud.wave + 1} · ⏱ {hud.nextWave}с</span>}
+        </div>
+        <div className="flex gap-2 items-center">
+          {mode === "multiplayer" && (
+            <button className="bg-[#2a3a1a] border border-green-700 px-2 py-1 rounded text-xs"
+              onClick={() => { G.current.activePlayer = 1 - G.current.activePlayer; G.current.selection = []; setBuildMenuFor(null); }}>
+              Игрок {hud.activePlayer + 1}
+            </button>
+          )}
+          <button className="bg-[#1a2412] border border-green-800 px-2 py-1 rounded text-xs" onClick={toggleMute}>{mutedUI ? "🔇" : "🔊"}</button>
+          <button className="bg-[#3a1a1a] border border-red-800 px-2 py-1 rounded text-xs" onClick={quit}>Меню</button>
+        </div>
+      </div>
+      <div className="relative flex-1">
+        {portrait && (
+          <div className="absolute inset-0 z-50 bg-[#141810] flex flex-col items-center justify-center gap-4 p-6 text-center">
+            <div className="text-5xl animate-pulse">📱↻</div>
+            <div className="text-xl font-bold text-yellow-300">Переверни телефон</div>
+          </div>
+        )}
+        <canvas ref={canvasRef} width={960} height={600}
+          className="w-full h-full block bg-[#2b2f1f]"
+          onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+        />
+        {hud.msg && <div className="absolute top-2 left-1/2 -translate-x-1/2 bg-black/70 text-yellow-300 px-4 py-1 rounded text-sm">{hud.msg}</div>}
+        {g && !g.over && (
+          <div className="absolute bottom-2 left-[15%] right-2 flex flex-wrap gap-1.5 justify-center">
+            {BUILDABLE.map(t => (
+              <button key={t}
+                className={`px-2.5 py-1.5 rounded text-[11px] border ${g.buildMode === t ? "bg-yellow-700 border-yellow-400" : "bg-[#1a2412]/90 border-green-800"}`}
+                onClick={() => { G.current.buildMode = G.current.buildMode === t ? null : t; sfx("click", 0.5); }}>
+                🏗 {BUILD_STATS[t].name} 💰{BUILD_STATS[t].cost}
+              </button>
+            ))}
+            {g.buildMode && <div className="absolute -top-7 left-1/2 -translate-x-1/2 text-[11px] bg-black/80 px-2 py-0.5 rounded">Тапни по карте у своей базы</div>}
+          </div>
+        )}
+        {g && buildMenuFor && (() => {
+          const b = g.ents.find(u => u.id === buildMenuFor);
+          if (!b) return null;
+          const list = b.type === "airfield" ? AIRFIELD_UNITS : b.type === "factory" ? FACTORY_UNITS : null;
+          if (!list) return null;
+          return (
+            <div className="absolute top-2 right-2 bg-black/85 border border-green-800 rounded p-2 text-[11px] flex flex-col gap-1 max-h-[80%] overflow-y-auto">
+              <div className="text-yellow-300">{b.type === "airfield" ? "🚁 Аэродром" : "🏭 Завод"} {b.queue.length ? `(${b.queue.length})` : ""}</div>
+              {list.map(t => (
+                <button key={t} className="bg-[#1a2412] border border-green-800 rounded px-2 py-1 text-left" onClick={() => queueUnit(t)}>
+                  {UNIT_STATS[t].name} · 💰{UNIT_STATS[t].cost} · ⏱{UNIT_STATS[t].build}с
+                </button>
+              ))}
+            </div>
+          );
+        })()}
+        {g && g.over && (
+          <div className="absolute inset-0 bg-black/85 flex flex-col items-center justify-center gap-4">
+            <div className={`text-2xl font-bold ${g.over.win === true || g.over.win === 0 ? "text-green-400" : "text-red-400"}`}>{g.over.text}</div>
+            {mode === "campaign" && g.over.win && g.mission < 3 && (
+              <button className="bg-[#2a3a1a] border border-green-600 px-6 py-2 rounded text-yellow-300" onClick={() => startGame("campaign", g.mission + 1)}>Миссия {g.mission + 1} →</button>
+            )}
+            <button className="bg-[#1a2412] border border-green-800 px-6 py-2 rounded" onClick={() => startGame(mode, mode === "campaign" ? g.mission : 1)}>Заново</button>
+            <button className="text-green-500 underline text-sm" onClick={quit}>В меню</button>
+          </div>
+        )}
+      </div>
+      <div className="px-3 py-0.5 bg-[#0d110a] border-t border-green-900 text-[9px] text-green-500/60 text-center">
+        Тап — выбрать · рамка — отряд · тап по врагу — атака · тап по миникарте (слева сверху) — выделить войска в районе
+      </div>
+    </div>
+  );
+}
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
